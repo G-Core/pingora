@@ -29,7 +29,7 @@ use tokio::io::{self, AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(feature = "boringssl")]
 use pingora_boringssl as ssl_lib;
 
-#[cfg(feature = "openssl")]
+#[cfg(all(feature = "openssl", not(feature = "boringssl")))]
 use pingora_openssl as ssl_lib;
 
 use ssl_lib::{hash::MessageDigest, ssl::SslRef};
@@ -58,9 +58,9 @@ where
     /// handshake after.
     pub fn new(ssl: ssl::Ssl, stream: T) -> Result<Self> {
         let mut ssl = ssl;
-        // BoringSSL re-checks the retry buffer's address unless this mode is set;
-        // coalesced vectored writes rebuild that buffer on every poll.
-        ssl.set_mode(ssl_lib::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
+        // Both backends re-check the retry buffer's address unless this mode is
+        // set; coalesced vectored writes rebuild that buffer on every poll.
+        ssl_lib::ext::ssl_set_accept_moving_write_buffer(&mut ssl);
         let ssl = InnerSsl::new(ssl, stream)
             .explain_err(TLSHandshakeFailure, |e| format!("ssl stream error: {e}"))?;
 

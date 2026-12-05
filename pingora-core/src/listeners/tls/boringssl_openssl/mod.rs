@@ -13,9 +13,11 @@
 // limitations under the License.
 
 use log::debug;
+#[cfg(feature = "boringssl")]
 use once_cell::sync::Lazy;
 use pingora_error::{ErrorType, ErrorType::InternalError, OrErr, Result};
 use std::ops::{Deref, DerefMut};
+#[cfg(feature = "boringssl")]
 use std::sync::Arc;
 
 use crate::listeners::tls::boringssl_openssl::alpn::valid_alpn;
@@ -24,11 +26,12 @@ use crate::offload::OffloadRuntime;
 pub use crate::protocols::tls::ALPN;
 use crate::protocols::IO;
 use crate::server::configuration::ServerConf;
+#[cfg(feature = "boringssl")]
 use crate::tls::ex_data::Index;
 use crate::tls::ssl::AlpnError;
-use crate::tls::ssl::{
-    NameType, Ssl, SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod, SslRef,
-};
+#[cfg(feature = "boringssl")]
+use crate::tls::ssl::{NameType, Ssl};
+use crate::tls::ssl::{SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod, SslRef};
 use crate::{
     listeners::{SharedTlsAcceptCallbacks, TlsAcceptCallbacks},
     protocols::tls::{
@@ -41,14 +44,24 @@ pub const TLS_CONF_ERR: ErrorType = ErrorType::Custom("TLSConfigError");
 /// Typed ex_data slot for the captured ClientHello.  Using the typed `Index`
 /// lets `SslRef::ex_data` / `replace_ex_data` (from boring / openssl) handle
 /// the box, destructor, and clone-on-read mechanics safely — no raw FFI needed.
+#[cfg(feature = "boringssl")]
 static CLIENT_HELLO_DATA_INDEX: Lazy<Index<Ssl, TlsClientHello>> = Lazy::new(|| {
     Ssl::new_ex_index::<TlsClientHello>().expect("failed to allocate client hello ex_data index")
 });
 
 pub(crate) fn client_hello_data(ssl: &SslRef) -> Option<TlsClientHello> {
-    ssl.ex_data(*CLIENT_HELLO_DATA_INDEX).cloned()
+    #[cfg(feature = "boringssl")]
+    {
+        ssl.ex_data(*CLIENT_HELLO_DATA_INDEX).cloned()
+    }
+    #[cfg(not(feature = "boringssl"))]
+    {
+        let _ = ssl;
+        None
+    }
 }
 
+#[cfg(feature = "boringssl")]
 pub(crate) fn set_client_hello_data(ssl: &mut SslRef, hello: TlsClientHello) {
     // `replace_ex_data` does the same first-write-wins / overwrite-in-place
     // semantics the previous raw-FFI implementation hand-rolled: returns the
@@ -65,6 +78,7 @@ pub(crate) fn set_client_hello_data(ssl: &mut SslRef, hello: TlsClientHello) {
 /// prefix. Returns `Some(Arc::from(&[]))` for a valid ClientHello with no
 /// extensions, and `None` for malformed/truncated input — callers treat `None`
 /// as "JA4 unavailable" rather than "no extensions".
+#[cfg(feature = "boringssl")]
 fn extract_extensions_bytes(body: &[u8]) -> Option<Arc<[u8]>> {
     // Skip legacy_version (2) + random (32)
     let after_fixed = body.get(34..)?;
@@ -158,31 +172,37 @@ impl TlsSettings {
             callbacks: Some(callbacks),
             offload_threadpool: None,
         };
-        settings
-            .accept_builder
-            .set_select_certificate_callback(|mut ch| {
-                let body = ch.as_bytes();
-                // The first 2 bytes of the ClientHello body are the legacy_version.
-                let legacy_version = if body.len() >= 2 {
-                    u16::from_be_bytes([body[0], body[1]])
-                } else {
-                    0
-                };
-                // None means malformed/truncated body — skip capture so JA4
-                // is absent rather than incorrect (empty extension list).
-                if let Some(extensions) = extract_extensions_bytes(body) {
-                    let hello = TlsClientHello {
-                        legacy_version,
-                        cipher_suites: Arc::from(ch.ciphers()),
-                        sni: ch.servername(NameType::HOST_NAME).map(|s| s.to_string()),
-                        extensions,
-                    };
-                    set_client_hello_data(ch.ssl_mut(), hello);
-                }
-                Ok(())
-            });
+        Self::install_client_hello_capture(&mut settings.accept_builder);
         Ok(settings)
     }
+
+    #[cfg(feature = "boringssl")]
+    fn install_client_hello_capture(builder: &mut SslAcceptorBuilder) {
+        builder.set_select_certificate_callback(|mut ch| {
+            let body = ch.as_bytes();
+            // The first 2 bytes of the ClientHello body are the legacy_version.
+            let legacy_version = if body.len() >= 2 {
+                u16::from_be_bytes([body[0], body[1]])
+            } else {
+                0
+            };
+            // None means malformed/truncated body — skip capture so JA4
+            // is absent rather than incorrect (empty extension list).
+            if let Some(extensions) = extract_extensions_bytes(body) {
+                let hello = TlsClientHello {
+                    legacy_version,
+                    cipher_suites: Arc::from(ch.ciphers()),
+                    sni: ch.servername(NameType::HOST_NAME).map(|s| s.to_string()),
+                    extensions,
+                };
+                set_client_hello_data(ch.ssl_mut(), hello);
+            }
+            Ok(())
+        });
+    }
+
+    #[cfg(not(feature = "boringssl"))]
+    fn install_client_hello_capture(_builder: &mut SslAcceptorBuilder) {}
 
     /// Offload server-side TLS handshakes for this endpoint to dedicated
     /// single-threaded runtime pools.

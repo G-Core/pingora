@@ -21,8 +21,8 @@ use openssl::x509::store::X509StoreRef;
 use openssl::x509::verify::X509VerifyParamRef;
 use openssl::x509::X509Ref;
 use openssl_sys::{
-    SSL_ctrl, EVP_PKEY, SSL, SSL_CTRL_SET_GROUPS_LIST, SSL_CTRL_SET_VERIFY_CERT_STORE, X509,
-    X509_VERIFY_PARAM,
+    SSL_ctrl, EVP_PKEY, SSL, SSL_CTRL_MODE, SSL_CTRL_SET_GROUPS_LIST,
+    SSL_CTRL_SET_VERIFY_CERT_STORE, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, X509, X509_VERIFY_PARAM,
 };
 use std::ffi::CString;
 use std::os::raw;
@@ -126,6 +126,18 @@ pub fn ssl_add_chain_cert(ssl: &mut SslRef, cert: &X509Ref) -> Result<(), ErrorS
         ))?;
     }
     Ok(())
+}
+
+/// Allow vectored writes to rebuild their retry buffer between polls.
+pub fn ssl_set_accept_moving_write_buffer(ssl: &mut SslRef) {
+    unsafe {
+        SSL_ctrl(
+            ssl.as_ptr(),
+            SSL_CTRL_MODE,
+            SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
+            std::ptr::null_mut(),
+        );
+    }
 }
 
 /// Set renegotiation

@@ -170,7 +170,12 @@ where
         // Enable partial chain verification to allow intermediate CAs as trust anchors.
         // This is needed when proxy_ssl_ca contains an intermediate certificate (like Let's Encrypt E8)
         // rather than a root CA.
+        #[cfg(feature = "boringssl")]
         store_builder.set_flags(X509VerifyFlags::PARTIAL_CHAIN);
+        #[cfg(all(feature = "openssl", not(feature = "boringssl")))]
+        store_builder
+            .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
+            .or_err(InternalError, "failed to set cert store flags")?;
         ssl_set_verify_cert_store(&mut ssl_conf, &store_builder.build())
             .or_err(InternalError, "failed to load cert store")?;
     }

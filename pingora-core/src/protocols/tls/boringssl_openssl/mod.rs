@@ -19,7 +19,7 @@ mod stream;
 #[cfg(feature = "boringssl")]
 use pingora_boringssl as ssl_lib;
 
-#[cfg(feature = "openssl")]
+#[cfg(all(feature = "openssl", not(feature = "boringssl")))]
 use pingora_openssl as ssl_lib;
 
 use ssl_lib::{ssl::SslRef, x509::X509};

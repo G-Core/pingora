@@ -39,10 +39,11 @@ pub struct SslDigest {
     /// retrieve with `extension.get::<YourType>()`.
     pub extension: SslDigestExtension,
     /// The structured `ClientHello` captured by the TLS listener during the
-    /// `select_certificate_callback`.  Always set on a successful BoringSSL/
-    /// OpenSSL handshake when a `TlsAccept` callback object is installed; `None`
-    /// when the ClientHello body could not be parsed (malformed/truncated) or
-    /// when no callback object was registered.
+    /// `select_certificate_callback`. Set on a successful BoringSSL handshake
+    /// when a `TlsAccept` callback object is installed; `None` when the
+    /// ClientHello body could not be parsed (malformed/truncated), when no
+    /// callback object was registered, or on the OpenSSL backend, which does
+    /// not capture a ClientHello.
     pub client_hello: Option<TlsClientHello>,
 }
 

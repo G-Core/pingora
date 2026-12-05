@@ -142,6 +142,8 @@ pub(crate) type SharedTlsAcceptCallbacks = Arc<dyn TlsAccept + Send + Sync>;
 ///
 /// Fields are pre-extracted from BoringSSL's `ClientHello` struct during the
 /// `select_certificate_callback`, so callers do not need to parse raw bytes.
+/// The OpenSSL backend captures no ClientHello: there, `SslDigest::client_hello`
+/// is always `None`.
 /// Wire-order bytes (big-endian per RFC 8446 §4.1.2); `cipher_suites` and
 /// `extensions` exclude their respective 2-byte length prefixes.
 ///

@@ -110,7 +110,7 @@ pub use pingora_error::{ErrorType::*, *};
 #[cfg(feature = "boringssl")]
 pub use pingora_boringssl as tls;
 
-#[cfg(feature = "openssl")]
+#[cfg(all(feature = "openssl", not(feature = "boringssl")))]
 pub use pingora_openssl as tls;
 
 #[cfg(feature = "rustls")]

@@ -98,6 +98,11 @@ pub fn ssl_add_chain_cert(ssl: &mut SslRef, cert: &X509Ref) -> Result<(), ErrorS
     Ok(())
 }
 
+/// Allow vectored writes to rebuild their retry buffer between polls.
+pub fn ssl_set_accept_moving_write_buffer(ssl: &mut SslRef) {
+    ssl.set_mode(boring::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
+}
+
 /// Set renegotiation
 ///
 /// This function is specific to BoringSSL
