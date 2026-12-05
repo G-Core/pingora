@@ -130,6 +130,8 @@ pub fn ssl_add_chain_cert(ssl: &mut SslRef, cert: &X509Ref) -> Result<(), ErrorS
 
 /// Allow vectored writes to rebuild their retry buffer between polls.
 pub fn ssl_set_accept_moving_write_buffer(ssl: &mut SslRef) {
+    // SAFETY: `ssl.as_ptr()` is a live `SSL*` for the borrow; `SSL_CTRL_MODE`
+    // only ORs mode bits and ignores `parg`, so the null pointer is not read.
     unsafe {
         SSL_ctrl(
             ssl.as_ptr(),
