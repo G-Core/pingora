@@ -123,4 +123,73 @@ pub(crate) mod test_util {
         }
     }
     impl Peek for FlushTrackingMock {}
+
+    /// A wrapper around [`Mock`] whose shutdown never completes. Reads and
+    /// writes delegate to the inner mock, so a test can park a session's
+    /// shutdown while the idle sweeper is free to abort the stream.
+    #[derive(Debug)]
+    pub(crate) struct PendingShutdownMock {
+        inner: Mock,
+    }
+
+    impl PendingShutdownMock {
+        pub(crate) fn new(mock: Mock) -> Self {
+            Self { inner: mock }
+        }
+    }
+
+    impl AsyncRead for PendingShutdownMock {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for PendingShutdownMock {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Shutdown for PendingShutdownMock {
+        async fn shutdown(&mut self) -> () {}
+    }
+    impl UniqueID for PendingShutdownMock {
+        fn id(&self) -> UniqueIDType {
+            0
+        }
+    }
+    impl Ssl for PendingShutdownMock {}
+    impl GetTimingDigest for PendingShutdownMock {
+        fn get_timing_digest(&self) -> Vec<Option<TimingDigest>> {
+            vec![]
+        }
+    }
+    impl GetProxyDigest for PendingShutdownMock {
+        fn get_proxy_digest(&self) -> Option<Arc<ProxyDigest>> {
+            None
+        }
+    }
+    impl GetSocketDigest for PendingShutdownMock {
+        fn get_socket_digest(&self) -> Option<Arc<SocketDigest>> {
+            None
+        }
+    }
+    impl Peek for PendingShutdownMock {}
 }

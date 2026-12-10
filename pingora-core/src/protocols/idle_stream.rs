@@ -88,9 +88,15 @@ const TIMED_OUT_MSG: &str = "downstream idle timeout";
 
 /// High bit of `IdleConnState::state`: aborted flag.
 const ABORTED_BIT: u64 = 1u64 << 63;
-/// Low 63 bits of `IdleConnState::state`: `last_activity` micros since `ORIGIN`.
-/// 63 bits give ~292,471 years of headroom at microsecond resolution.
-const ACTIVITY_MASK: u64 = !ABORTED_BIT;
+/// Bits `[COUNT_SHIFT, 63)` of `IdleConnState::state`: live in-flight holds.
+/// 12 bits cap the count at 4095 concurrent holds per connection, far above any
+/// HTTP/2 stream limit.
+const COUNT_SHIFT: u32 = 51;
+const COUNT_MASK: u64 = ((1u64 << 12) - 1) << COUNT_SHIFT;
+const MAX_IN_FLIGHT: u64 = (1u64 << 12) - 1;
+/// Low 51 bits of `IdleConnState::state`: `last_activity` micros since `ORIGIN`.
+/// 51 bits give ~71 years of headroom at microsecond resolution.
+const ACTIVITY_MASK: u64 = (1u64 << COUNT_SHIFT) - 1;
 
 /// Monotonic clock origin. Using `tokio::time::Instant` makes the wrapper
 /// honour `tokio::test(start_paused = true)` in unit tests, and is identical
@@ -102,8 +108,8 @@ fn monotonic_micros() -> u64 {
     let micros = Instant::now()
         .saturating_duration_since(*ORIGIN)
         .as_micros();
-    // Saturate to 63 bits so the high bit of `state` is never accidentally
-    // set by the activity timestamp (the high bit is reserved for ABORTED).
+    // Mask to `ACTIVITY_MASK` so the timestamp never spills into the
+    // hold-count or abort bits of `state`.
     let v = u64::try_from(micros).unwrap_or(u64::MAX);
     v & ACTIVITY_MASK
 }
@@ -127,13 +133,13 @@ fn sweep_interval_for(idle_timeout_micros: u64) -> Duration {
 
 /// Per-connection state shared between the wrapped stream and the sweeper.
 ///
-/// `(aborted, last_activity)` are packed into a single `AtomicU64` so the
-/// sweeper can atomically CAS-set the abort flag only when
-/// `last_activity` has not changed since its read. Without this packing,
-/// a sweeper running on a different worker thread could abort a
-/// connection that received bytes between the load of `last_activity`
-/// and the store of `aborted` (a TOCTOU race possible on tokio
-/// multi-thread / work-stealing runtimes).
+/// `(aborted, in_flight, last_activity)` are packed into a single
+/// `AtomicU64` so every update and the sweeper's abort CAS cover them
+/// together. Without this packing, a sweeper running on a different worker
+/// thread could abort a connection that received bytes, or took its first
+/// in-flight hold, between the sweeper's separate loads of `in_flight` and
+/// `last_activity` (a TOCTOU race possible on tokio multi-thread /
+/// work-stealing runtimes).
 ///
 /// `read_waker` and `write_waker` are kept distinct so that a caller
 /// using `tokio::io::split` (independent tasks driving read and write)
@@ -141,9 +147,10 @@ fn sweep_interval_for(idle_timeout_micros: u64) -> Duration {
 /// single-task drivers, both wakers refer to the same task and
 /// `AtomicWaker::register` deduplicates via `Waker::will_wake`.
 struct IdleConnState {
-    /// High bit `ABORTED_BIT`: aborted flag. Low 63 bits: `last_activity`
-    /// in micros since `ORIGIN`. Always accessed via CAS so the two
-    /// quantities update atomically together.
+    /// High bit `ABORTED_BIT`: aborted flag. Bits `[COUNT_SHIFT, 63)`:
+    /// live in-flight holds. Low bits: `last_activity` in micros since
+    /// `ORIGIN`. Always accessed via CAS so the three quantities update
+    /// atomically together.
     state: AtomicU64,
     read_waker: AtomicWaker,
     write_waker: AtomicWaker,
@@ -152,14 +159,14 @@ struct IdleConnState {
 
 impl IdleConnState {
     fn new(idle_timeout: Duration) -> Self {
-        // `monotonic_micros` masks the timestamp to 63 bits so the
-        // high bit (ABORTED_BIT) is never accidentally set here. If a
-        // future refactor removes that mask, this assert will catch it.
+        // `monotonic_micros` masks the timestamp to `ACTIVITY_MASK`, so it
+        // never sets the hold-count or abort bits here. If a future refactor
+        // removes that mask, this assert will catch it.
         let now = monotonic_micros();
         debug_assert_eq!(
-            now & ABORTED_BIT,
+            now & (ABORTED_BIT | COUNT_MASK),
             0,
-            "monotonic_micros leaked the abort bit into last_activity",
+            "monotonic_micros leaked into the hold-count or abort bits",
         );
         Self {
             state: AtomicU64::new(now),
@@ -169,9 +176,9 @@ impl IdleConnState {
         }
     }
 
-    /// Update `last_activity` to "now" while preserving the abort flag.
-    /// If already aborted, this is a no-op (no point recording activity
-    /// on a connection that's about to close).
+    /// Update `last_activity` to "now" while preserving the abort flag and
+    /// the in-flight hold count. If already aborted, this is a no-op (no
+    /// point recording activity on a connection that's about to close).
     ///
     /// Initial load is `Acquire` to synchronize with the sweeper's
     /// `Release` CAS in `try_mark_aborted_if_stale`; on retry, the CAS
@@ -184,9 +191,9 @@ impl IdleConnState {
             if cur & ABORTED_BIT != 0 {
                 return;
             }
-            // High bit clear (we just verified), so `cur | now` is the
-            // same as `now` after masking. Keep as explicit OR for clarity.
-            let new = (cur & ABORTED_BIT) | now;
+            // `now` is masked to ACTIVITY_MASK, so this keeps the abort bit
+            // and the hold count exactly as they were.
+            let new = (cur & !ACTIVITY_MASK) | now;
             match self
                 .state
                 .compare_exchange_weak(cur, new, Ordering::Release, Ordering::Relaxed)
@@ -202,22 +209,27 @@ impl IdleConnState {
         self.state.load(Ordering::Acquire) & ABORTED_BIT != 0
     }
 
-    /// Try to set the abort flag iff `last_activity` is at least
-    /// `idle_timeout` stale relative to `now_micros`. Uses CAS so a
-    /// concurrent `note_activity()` racing with the sweeper either:
-    ///   (a) wins, updates `last_activity`, our CAS fails, we re-read
-    ///       and observe the connection is no longer stale → skip; or
-    ///   (b) loses, our CAS succeeds, the conn task's next CAS sees
-    ///       ABORTED_BIT and bails (note_activity becomes a no-op).
+    /// Try to set the abort flag iff there is no in-flight hold and
+    /// `last_activity` is at least `idle_timeout` stale relative to
+    /// `now_micros`. The count and timestamp are read from one atomic word,
+    /// so a concurrent `hold()` cannot register a hold between the check and
+    /// the CAS: either the hold's CAS lands first and our CAS sees a
+    /// non-zero count, or ours lands first and the hold observes the abort.
     /// Returns `true` if we newly marked the connection aborted.
     ///
-    /// Initial load is `Acquire` to synchronize with `note_activity`'s
-    /// `Release` CAS.
+    /// Initial load is `Acquire` to synchronize with the writers' `Release`
+    /// CAS.
     fn try_mark_aborted_if_stale(&self, now_micros: u64) -> bool {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
             if cur & ABORTED_BIT != 0 {
-                return false; // already aborted by a previous sweep
+                return false; // already aborted by a previous sweeper
+            }
+            // A request in flight suspends the idle timer: the upstream wait
+            // is bounded by the upstream read timeout, not by downstream
+            // silence.
+            if cur & COUNT_MASK != 0 {
+                return false;
             }
             let last = cur & ACTIVITY_MASK;
             if now_micros.saturating_sub(last) < self.idle_timeout_micros {
@@ -232,6 +244,87 @@ impl IdleConnState {
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Increment the in-flight hold count and stamp `last_activity` in one
+    /// CAS, so the sweeper cannot observe the new activity without also
+    /// observing the hold.
+    fn acquire_hold(&self) {
+        let now = monotonic_micros();
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let count = (cur & COUNT_MASK) >> COUNT_SHIFT;
+            // `MAX_IN_FLIGHT` is far above any protocol's concurrent-stream
+            // cap; overflow would spill into the abort bit, so assert the
+            // invariant in debug builds and saturate in release builds.
+            debug_assert!(
+                count < MAX_IN_FLIGHT,
+                "in-flight hold count reached MAX_IN_FLIGHT",
+            );
+            let count = (count + 1).min(MAX_IN_FLIGHT);
+            let new = (cur & ABORTED_BIT) | (count << COUNT_SHIFT) | now;
+            match self
+                .state
+                .compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Decrement the in-flight hold count and stamp `last_activity` in one
+    /// CAS, so releasing the last hold restarts the idle period at that
+    /// instant rather than at an earlier, stale stamp.
+    fn release_hold(&self) {
+        let now = monotonic_micros();
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let count = ((cur & COUNT_MASK) >> COUNT_SHIFT).saturating_sub(1);
+            let new = (cur & ABORTED_BIT) | (count << COUNT_SHIFT) | now;
+            match self
+                .state
+                .compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// Cloneable control handle for an [`IdleStream`], used to suspend the idle
+/// timer while a request is in flight.
+#[derive(Clone)]
+pub struct IdleControl {
+    state: Arc<IdleConnState>,
+}
+
+impl fmt::Debug for IdleControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdleControl").finish_non_exhaustive()
+    }
+}
+
+impl IdleControl {
+    /// Take an in-flight hold. While any hold is alive the sweeper does not
+    /// abort the connection. Dropping the last hold restarts the idle period.
+    pub(crate) fn hold(&self) -> InFlightHold {
+        self.state.acquire_hold();
+        InFlightHold {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+/// RAII in-flight hold returned by `IdleControl::hold`.
+pub struct InFlightHold {
+    state: Arc<IdleConnState>,
+}
+
+impl Drop for InFlightHold {
+    fn drop(&mut self) {
+        self.state.release_hold();
     }
 }
 
@@ -460,6 +553,13 @@ impl IdleStream {
         let state = Arc::new(IdleConnState::new(idle_timeout));
         register_in_local_sweeper(&state);
         Self { inner, state }
+    }
+
+    /// Obtain a cloneable control handle for this connection.
+    pub fn control(&self) -> IdleControl {
+        IdleControl {
+            state: Arc::clone(&self.state),
+        }
     }
 }
 
@@ -758,6 +858,58 @@ mod tests {
         let upper = idle + expected_sweep_interval(idle);
         assert!(elapsed >= idle, "fired too early: {elapsed:?} < {idle:?}");
         assert!(elapsed <= upper, "fired too late: {elapsed:?} > {upper:?}");
+    }
+
+    #[test]
+    fn in_flight_count_is_packed_into_the_activity_word() {
+        let state = Arc::new(IdleConnState::new(Duration::from_secs(1)));
+        let control = IdleControl {
+            state: Arc::clone(&state),
+        };
+        let count = |state: &IdleConnState| {
+            (state.state.load(Ordering::Acquire) & COUNT_MASK) >> COUNT_SHIFT
+        };
+
+        assert_eq!(count(&state), 0);
+        let hold = control.hold();
+        assert_eq!(count(&state), 1);
+        let second = control.hold();
+        assert_eq!(count(&state), 2);
+        drop(second);
+        assert_eq!(count(&state), 1);
+        drop(hold);
+        assert_eq!(count(&state), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_flight_hold_suspends_timeout_and_release_restarts_it() {
+        let idle = Duration::from_millis(50);
+        let (_keep_writer_alive, reader_half) = tokio::io::duplex(1024);
+        let mut stream = IdleStream::new(Box::new(reader_half), idle);
+        let control = stream.control();
+        let hold = control.hold();
+        let mut buf = [0u8; 16];
+
+        let outcome = tokio::time::timeout(idle * 3, stream.read(&mut buf)).await;
+        assert!(
+            outcome.is_err(),
+            "connection aborted while an in-flight hold was alive: {outcome:?}"
+        );
+
+        let released = Instant::now();
+        drop(hold);
+        let err = stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let elapsed = Instant::now().saturating_duration_since(released);
+        let upper = idle + expected_sweep_interval(idle);
+        assert!(
+            elapsed >= idle,
+            "fired before one idle period from release: {elapsed:?} < {idle:?}"
+        );
+        assert!(
+            elapsed <= upper,
+            "fired later than one idle period from release: {elapsed:?} > {upper:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

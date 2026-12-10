@@ -1257,6 +1257,8 @@ enum FinishWriteState {
     Flushing,
     /// Finish complete
     Done,
+    /// Finish timed out - cannot be resumed
+    TimedOut,
 }
 
 // Custom Debug implementation since WriteBuf doesn't implement Debug
@@ -1268,6 +1270,7 @@ impl std::fmt::Debug for FinishWriteState {
             FinishWriteState::WritingLastChunk(_) => write!(f, "WritingLastChunk"),
             FinishWriteState::Flushing => write!(f, "Flushing"),
             FinishWriteState::Done => write!(f, "Done"),
+            FinishWriteState::TimedOut => write!(f, "TimedOut"),
         }
     }
 }
@@ -1285,6 +1288,11 @@ struct SendBodyState {
     timeout_duration: Option<std::time::Duration>,
     /// Timeout future (only created if write returns Pending)
     timeout_fut: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>>,
+    /// Timeout duration for the queued finish task, if any
+    finish_timeout_duration: Option<std::time::Duration>,
+    /// Finish-task timeout future (only created if the finish write is Pending)
+    finish_timeout_fut:
+        Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for SendBodyState {
@@ -1297,6 +1305,11 @@ impl std::fmt::Debug for SendBodyState {
                 "timeout_fut",
                 &self.timeout_fut.as_ref().map(|_| "Some(Future)"),
             )
+            .field("finish_timeout_duration", &self.finish_timeout_duration)
+            .field(
+                "finish_timeout_fut",
+                &self.finish_timeout_fut.as_ref().map(|_| "Some(Future)"),
+            )
             .finish()
     }
 }
@@ -1308,6 +1321,8 @@ impl SendBodyState {
             write_state: WriteState::Idle,
             timeout_duration: None,
             timeout_fut: None,
+            finish_timeout_duration: None,
+            finish_timeout_fut: None,
         }
     }
 }
@@ -1791,7 +1806,7 @@ impl BodyWriter {
     pub fn has_pending_finish_task(&self) -> bool {
         !matches!(
             self.send_finish_state,
-            FinishWriteState::NotStarted | FinishWriteState::Done
+            FinishWriteState::NotStarted | FinishWriteState::Done | FinishWriteState::TimedOut
         )
     }
 
@@ -1799,10 +1814,15 @@ impl BodyWriter {
     /// This is a non-async function that just marks the finish as pending.
     /// Call `write_current_finish_task()` to actually perform the finish.
     ///
+    /// `timeout`, if set, bounds the finish write and flush across
+    /// cancellations, like [`Self::send_body_task`].
+    ///
     /// This API is stateful and cancel-safe - use it when you need to finish
     /// the body in a `tokio::select!` loop or other cancellable context.
-    pub fn send_finish_task(&mut self) {
+    pub fn send_finish_task(&mut self, timeout: Option<std::time::Duration>) {
         self.send_finish_state = FinishWriteState::Idle;
+        self.send_body_state.finish_timeout_duration = timeout;
+        self.send_body_state.finish_timeout_fut = None;
     }
 
     /// Async function that performs the current queued finish task on the stream.
@@ -1829,6 +1849,15 @@ impl BodyWriter {
     where
         S: AsyncWrite + Unpin + Send,
     {
+        // A finish that timed out is terminal: resuming it would restart the
+        // deadline against a partially written terminator.
+        if matches!(self.send_finish_state, FinishWriteState::TimedOut) {
+            return Poll::Ready(Error::e_explain(
+                WriteTimedout,
+                "finish task previously timed out",
+            ));
+        }
+
         // If no finish queued, return None
         if matches!(
             self.send_finish_state,
@@ -1838,13 +1867,40 @@ impl BodyWriter {
         }
 
         // Route to body-mode-specific implementation
-        match self.body_mode {
+        let result = match self.body_mode {
             BM::Complete(_) => Poll::Ready(Ok(None)),
             BM::ContentLength(_, _) => self.poll_finish_content_length_task(cx, stream),
             BM::ChunkedEncoding(_) => self.poll_finish_chunked_task(cx, stream),
             BM::UntilClose(_) => self.poll_finish_until_close_task(cx, stream),
             BM::ToSelect => Poll::Ready(Ok(None)),
+        };
+
+        if result.is_ready() {
+            self.send_body_state.finish_timeout_fut = None;
+            return result;
         }
+
+        // Write is pending; enforce the finish timeout lazily, like the body
+        // task timeout, so it persists across `select!` cancellations.
+        if let Some(duration) = self.send_body_state.finish_timeout_duration {
+            let timeout = self
+                .send_body_state
+                .finish_timeout_fut
+                .get_or_insert_with(|| {
+                    Box::pin(pingora_timeout::sleep(duration))
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>
+                });
+            if timeout.as_mut().poll(cx).is_ready() {
+                self.send_body_state.finish_timeout_fut = None;
+                self.send_finish_state = FinishWriteState::TimedOut;
+                return Poll::Ready(Error::e_explain(
+                    WriteTimedout,
+                    "finishing body task timed out",
+                ));
+            }
+        }
+
+        Poll::Pending
     }
 
     /// Finish content-length body - just validates and updates state.
@@ -1924,6 +1980,11 @@ impl BodyWriter {
                 }
                 FinishWriteState::NotStarted => {
                     unreachable!("NotStarted state should have been handled in poll_write_current_finish_task")
+                }
+                FinishWriteState::TimedOut => {
+                    unreachable!(
+                        "TimedOut state should have been handled in poll_write_current_finish_task"
+                    )
                 }
             }
         }
@@ -4577,7 +4638,7 @@ mod test_body_task_api {
         );
 
         // Queue the finish task
-        body_writer.send_finish_task();
+        body_writer.send_finish_task(None);
         assert!(body_writer.has_pending_finish_task());
 
         // Write the finish in a select! loop with cancellations
@@ -4641,7 +4702,7 @@ mod test_body_task_api {
             "Content-length body write should flush once (all bytes written)"
         );
 
-        body_writer.send_finish_task();
+        body_writer.send_finish_task(None);
         let mock_io_finish = Builder::new().build();
         let (mut flush_mock_finish, flush_count_finish) = FlushTrackingMock::new(mock_io_finish);
         let result = body_writer
@@ -4707,7 +4768,7 @@ mod test_body_task_api {
         );
 
         // Finish should succeed since all content-length bytes were written
-        body_writer.send_finish_task();
+        body_writer.send_finish_task(None);
         let mut mock_io_finish = Builder::new().build();
         let result = body_writer
             .write_current_finish_task(&mut mock_io_finish)
@@ -4927,7 +4988,7 @@ mod test_poll_body_writer {
         bw.init_chunked();
         // Pretend we already wrote 5 application bytes.
         bw.body_mode = BodyMode::ChunkedEncoding(5);
-        bw.send_finish_task();
+        bw.send_finish_task(None);
 
         let res = drive(|cx| bw.poll_write_current_finish_task(cx, Pin::new(&mut mock)));
         assert!(res.is_ok());

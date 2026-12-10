@@ -39,6 +39,7 @@ use crate::protocols::http::{
     authority::validate_request_authority, body_buffer::FixedBuffer, date, HttpTask,
     ReusableHttpStream,
 };
+use crate::protocols::idle_stream::{IdleControl, InFlightHold};
 use crate::protocols::{Digest, SocketAddr, Stream};
 use crate::utils::{BufRef, KVRef};
 
@@ -105,6 +106,10 @@ pub struct HttpSession {
     total_drain_timeout: Option<Duration>,
     /// A copy of the response that is already written to the client
     response_written: Option<Box<ResponseHeader>>,
+    /// Set once a response-header write or flush has failed or timed out. Bytes
+    /// may already be on the wire, so no further header may be written and the
+    /// connection must not be reused.
+    response_header_write_failed: bool,
     /// The parsed request header
     request_header: Option<Box<RequestHeader>>,
     /// An internal buffer that holds a copy of the request body up to a certain size
@@ -124,6 +129,9 @@ pub struct HttpSession {
     /// Number of times the upstream connection associated with this session can be reused
     /// after this session ends
     keepalive_reuses_remaining: Option<u32>,
+    /// In-flight mark for the enclosing `IdleStream`, if the connection has one.
+    in_flight: Option<Box<InFlightState>>,
+
     /// User-defined context carried across requests on the same keepalive connection.
     /// Set by [`HttpPersistentSettings::apply_to_session`](crate::apps::HttpPersistentSettings::apply_to_session),
     /// consumed by the proxy layer via [`take_connection_user_context`](Self::take_connection_user_context).
@@ -158,11 +166,26 @@ pub struct HttpSession {
     pipelined_idle_bytes_stashed: bool,
 }
 
+/// Holds the connection's idle control and, while a parsed request is in
+/// flight, its in-flight mark. Boxed in [`HttpSession`] to keep the session
+/// small.
+struct InFlightState {
+    control: IdleControl,
+    hold: Option<InFlightHold>,
+}
+
 impl HttpSession {
     /// Create a new http server session from an established (TCP or TLS) [`Stream`].
     /// The created session needs to call [`Self::read_request()`] first before performing
     /// any other operations.
     pub fn new(underlying_stream: Stream) -> Self {
+        Self::new_with_idle_control(underlying_stream, None)
+    }
+
+    pub(crate) fn new_with_idle_control(
+        underlying_stream: Stream,
+        idle_control: Option<IdleControl>,
+    ) -> Self {
         // TODO: maybe we should put digest in the connection itself
         let digest = Box::new(Digest {
             ssl_digest: underlying_stream.get_ssl_digest(),
@@ -182,6 +205,7 @@ impl HttpSession {
             keepalive_timeout: KeepaliveStatus::Off,
             update_resp_headers: true,
             response_written: None,
+            response_header_write_failed: false,
             request_header: None,
             read_timeout: Some(Duration::from_secs(60)),
             write_timeout: None,
@@ -196,6 +220,12 @@ impl HttpSession {
             // default on to avoid rejecting requests after body as pipelined
             close_on_response_before_downstream_finish: true,
             keepalive_reuses_remaining: None,
+            in_flight: idle_control.map(|control| {
+                Box::new(InFlightState {
+                    control,
+                    hold: None,
+                })
+            }),
             connection_user_context: None,
             half_closed: false,
             abort_on_close: true,
@@ -424,6 +454,10 @@ impl HttpSession {
                             self.set_keepalive(None);
                         }
                         self.validate_request()?;
+
+                        if let Some(in_flight) = self.in_flight.as_mut() {
+                            in_flight.hold = Some(in_flight.control.hold());
+                        }
 
                         return Ok(Some(s));
                     }
@@ -658,19 +692,48 @@ impl HttpSession {
             return Ok(());
         };
 
-        match self.underlying_stream.write_all(&write_buf).await {
-            Ok(()) => {
-                // flush the stream if 1xx header or there is no response body
-                if flush || self.body_writer.finished() {
-                    self.underlying_stream
-                        .flush()
-                        .await
-                        .or_err(WriteError, "flushing response header")?;
-                }
-                self.response_written = Some(header);
-                Ok(())
+        let write_result = match self.write_timeout(write_buf.len()) {
+            Some(t) => match timeout(t, self.underlying_stream.write_all(&write_buf)).await {
+                Ok(res) => res.or_err(WriteError, "writing response header"),
+                Err(_) => Error::e_explain(
+                    WriteTimedout,
+                    format!("writing response header, timeout: {t:?}"),
+                ),
+            },
+            None => self
+                .underlying_stream
+                .write_all(&write_buf)
+                .await
+                .or_err(WriteError, "writing response header"),
+        };
+        if let Err(e) = write_result {
+            self.response_header_write_failed = true;
+            return Err(e);
+        }
+
+        // flush the stream if 1xx header or there is no response body
+        if flush || self.body_writer.finished() {
+            if let Err(e) = self.flush_downstream("flushing response header").await {
+                self.response_header_write_failed = true;
+                return Err(e);
             }
-            Err(e) => Error::e_because(WriteError, "writing response header", e),
+        }
+        self.response_written = Some(header);
+        Ok(())
+    }
+
+    /// Flush the downstream stream, bounded by the session's write timeout.
+    async fn flush_downstream(&mut self, context: &'static str) -> Result<()> {
+        match self.write_timeout(0) {
+            Some(t) => match timeout(t, self.underlying_stream.flush()).await {
+                Ok(res) => res.or_err(WriteError, context),
+                Err(_) => Error::e_explain(WriteTimedout, format!("{context}, timeout: {t:?}")),
+            },
+            None => self
+                .underlying_stream
+                .flush()
+                .await
+                .or_err(WriteError, context),
         }
     }
 
@@ -749,10 +812,11 @@ impl HttpSession {
 
     /// Return whether the session will be keepalived for connection reuse.
     pub fn will_keepalive(&self) -> bool {
-        !matches!(
-            (&self.keepalive_timeout, self.keepalive_reuses_remaining),
-            (KeepaliveStatus::Off, _) | (_, Some(0))
-        )
+        !self.response_header_write_failed
+            && !matches!(
+                (&self.keepalive_timeout, self.keepalive_reuses_remaining),
+                (KeepaliveStatus::Off, _) | (_, Some(0))
+            )
     }
 
     // `Keep-Alive: timeout=5, max=1000` => 5, 1000
@@ -818,6 +882,13 @@ impl HttpSession {
         &mut self,
         header: &mut ResponseHeader,
     ) -> Result<Option<(Bytes, bool)>> {
+        if self.response_header_write_failed {
+            return Error::e_explain(
+                WriteError,
+                "response header write already failed on this connection",
+            );
+        }
+
         // Check if we should ignore informational responses
         if header.status.is_informational() && self.ignore_info_resp(header.status.into()) {
             debug!("ignoring informational headers");
@@ -1072,17 +1143,30 @@ impl HttpSession {
     /// For chunked encoding response, this call will also send the last chunk.
     /// For upgraded sessions, this call will also close the reading of the client body.
     pub async fn finish_body(&mut self) -> Result<Option<usize>> {
-        let res = self.body_writer.finish(&mut self.underlying_stream).await?;
-        self.underlying_stream
-            .flush()
-            .await
-            .or_err(WriteError, "flushing body")?;
+        let res = match self.write_timeout(0) {
+            Some(t) => match timeout(t, self.do_finish_body()).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Error::e_explain(
+                        WriteTimedout,
+                        format!("finishing body, timeout: {t:?}"),
+                    )
+                }
+            },
+            None => self.do_finish_body().await?,
+        };
 
         trace!(
             "finish body (response body writer), upgraded: {}",
             self.upgraded
         );
         self.maybe_force_close_body_reader();
+        Ok(res)
+    }
+
+    async fn do_finish_body(&mut self) -> Result<Option<usize>> {
+        let res = self.body_writer.finish(&mut self.underlying_stream).await?;
+        self.flush_downstream("flushing body").await?;
         Ok(res)
     }
 
@@ -1300,6 +1384,12 @@ impl HttpSession {
     /// Close the connection abruptly. This allows to signal the client that the connection is closed
     /// before dropping [`HttpSession`]
     pub async fn shutdown(&mut self) {
+        // Release the in-flight hold before awaiting the transport close: the
+        // close_notify write/flush is otherwise unbounded while the hold
+        // suspends the idle sweeper.
+        if let Some(in_flight) = self.in_flight.as_mut() {
+            in_flight.hold = None;
+        }
         let _ = self.underlying_stream.shutdown().await;
     }
 
@@ -1452,9 +1542,14 @@ impl HttpSession {
                     .then(|| self.take_body_overread())
                     .flatten()
                     .filter(|prefix| !prefix.is_empty());
+                let idle_control = self
+                    .in_flight
+                    .as_ref()
+                    .map(|in_flight| in_flight.control.clone());
                 Ok(Some(ReusableHttpStream::new(
                     self.underlying_stream,
                     pipelined_prefix,
+                    idle_control,
                 )))
             }
         }
@@ -1570,10 +1665,9 @@ impl HttpSession {
                     self.write_body_batch(&body_batch)
                         .await
                         .map_err(|e| e.into_down())?;
-                    self.underlying_stream
-                        .flush()
+                    self.flush_downstream("flushing response")
                         .await
-                        .or_err(WriteError, "flushing response")?;
+                        .map_err(|e| e.into_down())?;
                     return Err(e);
                 }
             }
@@ -1618,12 +1712,15 @@ impl HttpSession {
             if let Some(ref writer_state) = self.proxy_task_state.current_writer {
                 match writer_state {
                     ProxyTaskWriter::WritingHeader(_, _) => {
-                        let _bytes_written = self
+                        let result = self
                             .proxy_task_state
                             .header_writer()
                             .write_current_header_task(&mut self.underlying_stream)
-                            .await
-                            .map_err(|e| e.into_down())?;
+                            .await;
+                        if let Err(e) = result {
+                            self.response_header_write_failed = true;
+                            return Err(e.into_down());
+                        }
                     }
                     ProxyTaskWriter::WritingBody(_) => {
                         let written = self
@@ -1669,7 +1766,7 @@ impl HttpSession {
             // Pop next task
             let Some(task) = self.proxy_task_state.tasks.pop_front() else {
                 if end_stream {
-                    self.body_writer.send_finish_task();
+                    self.body_writer.send_finish_task(self.write_timeout(0));
                     self.proxy_task_state.current_writer = Some(ProxyTaskWriter::FinishingBody);
                     continue;
                 }
@@ -1686,9 +1783,10 @@ impl HttpSession {
                     };
                     // header only responses will want to flush
                     let flush = should_flush || self.body_writer.finished();
+                    let timeout = self.write_timeout(write_buf.len());
                     self.proxy_task_state
                         .header_writer()
-                        .send_header_task(write_buf, flush, None);
+                        .send_header_task(write_buf, flush, timeout);
                     self.proxy_task_state.current_writer =
                         Some(ProxyTaskWriter::WritingHeader(header, end));
                 }
@@ -3154,6 +3252,234 @@ mod tests_stream {
             .write_body_batch(&[Bytes::from_static(b"abc")])
             .await;
         assert_eq!(res.unwrap_err().etype(), &WriteTimedout);
+    }
+
+    #[tokio::test]
+    async fn header_write_is_bounded_by_write_timeout_under_hold() {
+        let read_wire = b"GET / HTTP/1.1\r\n\r\n";
+        // The peer never drains: the first write parks on `wait`.
+        let mock_io = Builder::new()
+            .read(read_wire)
+            .wait(Duration::from_secs(5))
+            .build();
+        let idle = crate::protocols::idle_stream::IdleStream::new(
+            Box::new(mock_io),
+            Duration::from_secs(60),
+        );
+        let control = idle.control();
+        let mut http_stream = HttpSession::new_with_idle_control(Box::new(idle), Some(control));
+        http_stream.set_write_timeout(Some(Duration::from_millis(100)));
+        http_stream.update_resp_headers = false;
+        http_stream.read_request().await.unwrap();
+        assert!(
+            http_stream
+                .in_flight
+                .as_ref()
+                .is_some_and(|state| state.hold.is_some()),
+            "expected a live in-flight hold"
+        );
+
+        let res = http_stream
+            .write_response_header_ref(&ResponseHeader::build(StatusCode::OK, None).unwrap())
+            .await;
+        assert_eq!(res.unwrap_err().etype(), &WriteTimedout);
+    }
+
+    #[tokio::test]
+    async fn finish_body_is_bounded_by_write_timeout_under_hold() {
+        let read_wire = b"GET / HTTP/1.1\r\n\r\n";
+        let wire_header = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mock_io = Builder::new()
+            .read(read_wire)
+            .write(wire_header)
+            .wait(Duration::from_secs(5))
+            .build();
+        let idle = crate::protocols::idle_stream::IdleStream::new(
+            Box::new(mock_io),
+            Duration::from_secs(60),
+        );
+        let control = idle.control();
+        let mut http_stream = HttpSession::new_with_idle_control(Box::new(idle), Some(control));
+        http_stream.set_write_timeout(Some(Duration::from_millis(100)));
+        http_stream.update_resp_headers = false;
+        http_stream.read_request().await.unwrap();
+        assert!(
+            http_stream
+                .in_flight
+                .as_ref()
+                .is_some_and(|state| state.hold.is_some()),
+            "expected a live in-flight hold"
+        );
+
+        let mut response = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        response
+            .append_header("Transfer-Encoding", "chunked")
+            .unwrap();
+        http_stream
+            .write_response_header_ref(&response)
+            .await
+            .unwrap();
+
+        let res = http_stream.finish_body().await;
+        assert_eq!(res.unwrap_err().etype(), &WriteTimedout);
+    }
+
+    #[tokio::test]
+    async fn proxy_task_finish_is_bounded_by_write_timeout() {
+        let wire_header = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mock_io = Builder::new()
+            .write(wire_header)
+            .wait(Duration::from_secs(5))
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.update_resp_headers = false;
+        http_stream.set_write_timeout(Some(Duration::from_millis(100)));
+
+        let mut header = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        header
+            .insert_header("Transfer-Encoding", "chunked")
+            .unwrap();
+        http_stream.send_proxy_task(HttpTask::Header(Box::new(header), false));
+        http_stream.send_proxy_task(HttpTask::Body(None, true));
+
+        let res = http_stream.write_proxy_tasks().await;
+        assert_eq!(res.unwrap_err().etype(), &WriteTimedout);
+    }
+
+    #[tokio::test]
+    async fn timed_out_proxy_task_finish_is_terminal() {
+        let wire_header = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mock_io = Builder::new()
+            .write(wire_header)
+            .wait(Duration::from_secs(5))
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.update_resp_headers = false;
+        http_stream.set_write_timeout(Some(Duration::from_millis(100)));
+
+        let mut header = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        header
+            .insert_header("Transfer-Encoding", "chunked")
+            .unwrap();
+        http_stream.send_proxy_task(HttpTask::Header(Box::new(header), false));
+        http_stream.send_proxy_task(HttpTask::Body(None, true));
+
+        let res = http_stream.write_proxy_tasks().await;
+        assert_eq!(res.unwrap_err().etype(), &WriteTimedout);
+        assert!(!http_stream.body_writer.has_pending_finish_task());
+
+        // A resumable writer would start a fresh deadline; a terminal one
+        // errors out immediately even with no timeout left.
+        http_stream.set_write_timeout(None);
+        let res = http_stream.write_proxy_tasks().await;
+        assert_eq!(res.unwrap_err().etype(), &WriteTimedout);
+    }
+
+    #[tokio::test]
+    async fn failed_header_write_refuses_a_second_response_header() {
+        let read_wire = b"GET / HTTP/1.1\r\n\r\n";
+        let mock_io = Builder::new()
+            .read(read_wire)
+            .wait(Duration::from_secs(5))
+            .build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.set_write_timeout(Some(Duration::from_millis(100)));
+        http_stream.update_resp_headers = false;
+        http_stream.read_request().await.unwrap();
+        assert!(http_stream.will_keepalive());
+
+        let mut response = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        response.append_header("Content-Length", "0").unwrap();
+        let res = http_stream.write_response_header(Box::new(response)).await;
+        assert_eq!(res.unwrap_err().etype(), &WriteTimedout);
+        assert!(!http_stream.will_keepalive());
+
+        let res = http_stream
+            .write_response_header_ref(
+                &ResponseHeader::build(StatusCode::BAD_GATEWAY, None).unwrap(),
+            )
+            .await;
+        assert_eq!(res.unwrap_err().etype(), &WriteError);
+    }
+
+    #[tokio::test]
+    async fn failed_proxy_task_header_write_refuses_a_second_response_header() {
+        let mock_io = Builder::new().wait(Duration::from_secs(5)).build();
+        let mut http_stream = HttpSession::new(Box::new(mock_io));
+        http_stream.set_write_timeout(Some(Duration::from_millis(100)));
+        http_stream.update_resp_headers = false;
+
+        let mut header = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        header.append_header("Content-Length", "0").unwrap();
+        http_stream.send_proxy_task(HttpTask::Header(Box::new(header), true));
+        let res = http_stream.write_proxy_tasks().await;
+        assert_eq!(res.unwrap_err().etype(), &WriteTimedout);
+        assert!(!http_stream.will_keepalive());
+
+        let res = http_stream
+            .write_response_header_ref(
+                &ResponseHeader::build(StatusCode::BAD_GATEWAY, None).unwrap(),
+            )
+            .await;
+        assert_eq!(res.unwrap_err().etype(), &WriteError);
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_in_flight_hold() {
+        let mock_io = Builder::new().read(b"GET / HTTP/1.1\r\n\r\n").build();
+        let inner = crate::protocols::http::v1::test_util::PendingShutdownMock::new(mock_io);
+        let idle_stream = crate::protocols::idle_stream::IdleStream::new(
+            Box::new(inner),
+            Duration::from_millis(50),
+        );
+        let control = idle_stream.control();
+        let mut http_stream =
+            HttpSession::new_with_idle_control(Box::new(idle_stream), Some(control));
+        http_stream.read_request().await.unwrap();
+        assert!(
+            http_stream
+                .in_flight
+                .as_ref()
+                .is_some_and(|state| state.hold.is_some()),
+            "expected a live in-flight hold"
+        );
+
+        // Without releasing the hold the idle sweeper could not abort the
+        // parked shutdown, so this would hang until the outer timeout.
+        tokio::time::timeout(Duration::from_secs(5), http_stream.shutdown())
+            .await
+            .expect("shutdown stayed parked: the in-flight hold was not released");
+        assert!(
+            http_stream
+                .in_flight
+                .as_ref()
+                .is_some_and(|state| state.hold.is_none()),
+            "shutdown did not release the in-flight hold"
+        );
+    }
+
+    #[tokio::test]
+    async fn reuse_carries_the_connection_idle_control() {
+        let read_wire = b"GET / HTTP/1.1\r\n\r\n";
+        let mock_io = Builder::new().read(read_wire).build();
+        let idle = crate::protocols::idle_stream::IdleStream::new(
+            Box::new(mock_io),
+            Duration::from_secs(60),
+        );
+        let control = idle.control();
+        let mut http_stream = HttpSession::new_with_idle_control(Box::new(idle), Some(control));
+        http_stream.read_request().await.unwrap();
+
+        let reusable = http_stream
+            .reuse()
+            .await
+            .unwrap()
+            .expect("connection should be reusable");
+        let (_, _, carried) = reusable.into_parts_with_idle_control();
+        assert!(
+            carried.is_some(),
+            "reuse dropped the connection's idle control"
+        );
     }
 
     #[tokio::test]

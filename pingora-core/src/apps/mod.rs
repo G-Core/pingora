@@ -28,9 +28,9 @@ use crate::protocols::http::custom::server::Session as CustomServerSession;
 use crate::protocols::http::v2::server;
 use crate::protocols::http::{ReusableHttpStream, ServerSession};
 use crate::protocols::Digest;
-use crate::protocols::IdleStream;
 use crate::protocols::Stream;
 use crate::protocols::ALPN;
+use crate::protocols::{IdleControl, IdleStream};
 
 // https://datatracker.ietf.org/doc/html/rfc9113#section-3.4
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -111,7 +111,10 @@ pub struct HttpServerOptions {
     /// peer for this duration. Applied as a wrapper at the entry of
     /// [`HttpServerApp::process_new`], so it bounds H1 keep-alive idle, H2
     /// "no new streams" idle, the H2 handshake window, and TLS-handshake-done
-    /// stalls in one mechanism. `None` keeps the legacy unbounded behaviour.
+    /// stalls in one mechanism. The timer is suspended while a request is in
+    /// flight (an H1 session with a parsed request, or an open H2 stream) and
+    /// restarts when the last one finishes. `None` keeps the legacy unbounded
+    /// behaviour.
     pub downstream_idle_timeout: Option<Duration>,
 
     #[doc(hidden)]
@@ -234,13 +237,18 @@ impl HttpPersistentSettings {
 pub struct ReusedHttpStream {
     stream: Stream,
     persistent_settings: Option<HttpPersistentSettings>,
+    idle_control: Option<IdleControl>,
 }
 
 impl ReusedHttpStream {
+    /// Build a reused stream from a raw stream. The resulting stream has no
+    /// idle control, so later requests on it lose the in-flight idle
+    /// exemption.
     pub fn new(stream: Stream, persistent_settings: Option<HttpPersistentSettings>) -> Self {
         ReusedHttpStream {
             stream,
             persistent_settings,
+            idle_control: None,
         }
     }
 
@@ -250,15 +258,28 @@ impl ReusedHttpStream {
         reusable: ReusableHttpStream,
         mut persistent_settings: HttpPersistentSettings,
     ) -> Self {
-        let (stream, pipelined_prefix) = reusable.into_parts();
+        let (stream, pipelined_prefix, idle_control) = reusable.into_parts_with_idle_control();
         if let Some(prefix) = pipelined_prefix {
             persistent_settings.set_pipelined_prefix(prefix);
         }
-        Self::new(stream, Some(persistent_settings))
+        ReusedHttpStream {
+            stream,
+            persistent_settings: Some(persistent_settings),
+            idle_control,
+        }
     }
 
+    /// Take the raw stream and persistent settings. The idle control is
+    /// dropped, so a session rebuilt from them loses the in-flight idle
+    /// exemption.
     pub fn consume(self) -> (Stream, Option<HttpPersistentSettings>) {
         (self.stream, self.persistent_settings)
+    }
+
+    pub(crate) fn into_connection(
+        self,
+    ) -> (Stream, Option<HttpPersistentSettings>, Option<IdleControl>) {
+        (self.stream, self.persistent_settings, self.idle_control)
     }
 }
 
@@ -332,12 +353,15 @@ where
         // H1 keep-alive idle, H2 between-streams idle, H2-preface stalls and
         // any TLS-handshake-done-but-quiet attacker. The wrapper is transparent
         // to all the downstream protocol code.
+        let mut idle_control = None;
         if let Some(idle_timeout) = self
             .server_options()
             .as_ref()
             .and_then(|o| o.downstream_idle_timeout)
         {
-            stream = Box::new(IdleStream::new(stream, idle_timeout));
+            let idle_stream = IdleStream::new(stream, idle_timeout);
+            idle_control = Some(idle_stream.control());
+            stream = Box::new(idle_stream);
         }
 
         // h2c is for cleartext connections; on TLS, ALPN handles protocol negotiation.
@@ -396,10 +420,16 @@ where
                 |h2_stream, guard| {
                     let app = app.clone();
                     let shutdown = shutdown_for_session.clone();
+                    // An open H2 stream is an in-flight request: suspend the
+                    // connection idle timer until this session ends. Take the
+                    // hold before spawning so the session is covered from
+                    // acceptance, not from its first poll.
+                    let in_flight = idle_control.as_ref().map(|c| c.hold());
                     pingora_runtime::current_handle().spawn(async move {
                         // hold `guard` for the session's lifetime so the accept
                         // loop's idle timeout sees this connection as busy.
                         let _guard = guard;
+                        let _in_flight = in_flight;
                         // Note, `PersistentSettings` not currently relevant for h2
                         app.process_new_http(
                             ServerSession::<DS>::new_http2_with_custom_session(h2_stream),
@@ -414,7 +444,8 @@ where
             return self.clone().process_custom_session(stream, shutdown).await;
         } else {
             // No ALPN or ALPN::H1 and h2c was not configured, fallback to HTTP/1.1
-            let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
+            let mut session =
+                ServerSession::<DS>::new_http1_with_idle_control(stream, idle_control.clone());
             if *shutdown.borrow() {
                 // stop downstream from reusing if this service is shutting down soon
                 session.set_keepalive(None);
@@ -428,8 +459,10 @@ where
             );
 
             let mut result = self.process_new_http(session, shutdown).await;
-            while let Some((stream, persistent_settings)) = result.map(|r| r.consume()) {
-                let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
+            while let Some(reused) = result {
+                let (stream, persistent_settings, session_idle_control) = reused.into_connection();
+                let mut session =
+                    ServerSession::<DS>::new_http1_with_idle_control(stream, session_idle_control);
                 if let Some(persistent_settings) = persistent_settings {
                     persistent_settings.apply_to_session(&mut session);
                 }

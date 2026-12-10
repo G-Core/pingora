@@ -21,6 +21,7 @@ use super::v1::server::HttpSession as SessionV1;
 use super::v2::server::{HttpSession as SessionV2, Idle};
 use super::HttpTask;
 use crate::custom_session;
+use crate::protocols::idle_stream::IdleControl;
 use crate::protocols::{Digest, SocketAddr, Stream};
 use bytes::{Bytes, BytesMut};
 use http::HeaderValue;
@@ -35,20 +36,36 @@ use std::time::Duration;
 pub struct ReusableHttpStream {
     stream: Stream,
     pipelined_prefix: Option<BytesMut>,
+    idle_control: Option<IdleControl>,
 }
 
 impl ReusableHttpStream {
-    pub(crate) fn new(stream: Stream, pipelined_prefix: Option<BytesMut>) -> Self {
+    pub(crate) fn new(
+        stream: Stream,
+        pipelined_prefix: Option<BytesMut>,
+        idle_control: Option<IdleControl>,
+    ) -> Self {
         Self {
             stream,
             pipelined_prefix,
+            idle_control,
         }
     }
 
     /// Split the reusable connection into its underlying stream and optional
-    /// bytes already read for the next pipelined request.
+    /// bytes already read for the next pipelined request. The idle control is
+    /// dropped, so a session rebuilt from these parts has no in-flight idle
+    /// exemption.
     pub fn into_parts(self) -> (Stream, Option<BytesMut>) {
         (self.stream, self.pipelined_prefix)
+    }
+
+    /// Split the reusable connection, keeping the idle control that belongs to
+    /// its wrapped stream.
+    pub(crate) fn into_parts_with_idle_control(
+        self,
+    ) -> (Stream, Option<BytesMut>, Option<IdleControl>) {
+        (self.stream, self.pipelined_prefix, self.idle_control)
     }
 }
 
@@ -87,7 +104,20 @@ where
     /// Create a new [`Session`] with a concrete custom-session type from an
     /// established connection for HTTP/1.x.
     pub fn new_http1_with_custom_session(stream: Stream) -> Self {
-        Self::H1(SessionV1::new(stream))
+        Self::new_http1_with_idle_control(stream, None)
+    }
+
+    /// Create a new [`Session`] with a concrete custom-session type from an
+    /// established connection for HTTP/1.x.
+    ///
+    /// `idle_control` is the control handle of the connection's `IdleStream`,
+    /// if it has one. The session holds an in-flight mark from a parsed
+    /// request until it is reused or dropped, suspending the idle timer.
+    pub(crate) fn new_http1_with_idle_control(
+        stream: Stream,
+        idle_control: Option<IdleControl>,
+    ) -> Self {
+        Self::H1(SessionV1::new_with_idle_control(stream, idle_control))
     }
 
     /// Create a new [`Session`] with a concrete custom-session type from an
@@ -399,13 +429,12 @@ where
     }
 
     /// Sets the downstream read timeout. This will trigger if we're unable
-    /// to read from the stream after `timeout`.
-    ///
-    /// This is a noop for h2.
+    /// to read from the stream after `timeout`. On both protocols it is
+    /// applied per request-body read.
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
         match self {
             Self::H1(s) => s.set_read_timeout(timeout),
-            Self::H2(_) => {}
+            Self::H2(s) => s.set_read_timeout(timeout),
             Self::Subrequest(s) => s.set_read_timeout(timeout),
             Self::Custom(c) => c.set_read_timeout(timeout),
         }
@@ -415,7 +444,7 @@ where
     pub fn get_read_timeout(&self) -> Option<Duration> {
         match self {
             Self::H1(s) => s.get_read_timeout(),
-            Self::H2(_) => None,
+            Self::H2(s) => s.get_read_timeout(),
             Self::Subrequest(s) => s.get_read_timeout(),
             Self::Custom(s) => s.get_read_timeout(),
         }

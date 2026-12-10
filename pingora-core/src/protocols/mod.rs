@@ -27,7 +27,7 @@ pub use digest::{
     Digest, GetProxyDigest, GetSocketDigest, GetTimingDigest, ProtoDigest, SocketDigest,
     TimingDigest,
 };
-pub use idle_stream::IdleStream;
+pub use idle_stream::{IdleControl, IdleStream};
 pub use l4::ext::TcpKeepalive;
 pub use tls::ALPN;
 
