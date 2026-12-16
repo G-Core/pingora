@@ -325,9 +325,15 @@ where
                 },
 
                 body = rx.recv(), if !request_done => {
+                    // A body end queued before the 101 is a plain `Body`; after the
+                    // upgrade the downstream half sends `UpgradedBody` instead. If the
+                    // 101 is processed first, that stale pre-upgrade terminator must not
+                    // be read as the downstream ending the tunnel.
+                    let pre_upgrade_body_end = matches!(&body, Some(HttpTask::Body(..)));
                     match send_body_to1(client_session, body).await {
                         Ok(send_done) => {
-                            request_done = send_done;
+                            request_done = send_done
+                                && !(pre_upgrade_body_end && client_session.was_upgraded());
                             // An upgraded request is terminated when either side is done
                             if request_done && client_session.was_upgraded() {
                                 response_done = true;
@@ -1270,5 +1276,78 @@ mod tests {
 
         assert_eq!(err.etype(), &InvalidHTTPHeader);
         assert_eq!(err.esource(), &ErrorSource::Upstream);
+    }
+
+    /// Regression: a request-body end queued before the 101 is a plain `Body`
+    /// (post-upgrade ends are `UpgradedBody`). If the 101 is processed first, that
+    /// stale terminator must not be read as the downstream ending the tunnel.
+    #[tokio::test]
+    async fn h1_upstream_keeps_tunnel_open_across_stale_pre_upgrade_body_end() {
+        use std::sync::atomic::AtomicU8;
+        use std::time::Duration;
+
+        let (mut origin, upstream) = tokio::io::duplex(4096);
+        let mut client_session =
+            HttpSessionV1::new(Box::new(upstream) as pingora_core::protocols::Stream);
+
+        let downgrade_session = upgrade_request_session().await;
+        let req = downgrade_session.req_header().clone();
+        client_session
+            .write_request_header(Box::new(req))
+            .await
+            .expect("request header writes");
+
+        // Buffer the 101 before the proxy half is first polled, so its select can
+        // process the header before the queued request-body end.
+        origin
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .expect("101 written");
+        origin.flush().await.expect("101 flushed");
+
+        let proxy = Arc::new(HttpProxy::<ResponseFilter101, (), ()>::new(
+            ResponseFilter101,
+            Arc::new(ServerConf::default()),
+        ));
+        let (tx_upstream, mut rx_upstream) = tokio::sync::mpsc::channel(16);
+        let (tx_downstream, rx_downstream) = tokio::sync::mpsc::channel(16);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+
+        let mut upstream_half = {
+            let proxy = Arc::clone(&proxy);
+            tokio::spawn(async move {
+                proxy
+                    .proxy_handle_upstream(
+                        &mut client_session,
+                        tx_upstream,
+                        rx_downstream,
+                        pipe_state,
+                    )
+                    .await
+            })
+        };
+
+        let task = rx_upstream.recv().await.expect("101 forwarded");
+        assert!(
+            matches!(task, HttpTask::Header(_, _)),
+            "expected the 101 header task"
+        );
+
+        // The plain body end queued before the upgrade reaches the upstream half
+        // only now, after the tunnel has been established.
+        tx_downstream
+            .send(HttpTask::Body(None, true))
+            .await
+            .expect("body end sent");
+
+        // Keep `tx_downstream` alive: a dropped pipe legitimately ends the tunnel.
+        let completed = tokio::time::timeout(Duration::from_millis(200), &mut upstream_half).await;
+        assert!(
+            completed.is_err(),
+            "a stale pre-upgrade body end must not close the upgraded tunnel"
+        );
+        upstream_half.abort();
     }
 }
